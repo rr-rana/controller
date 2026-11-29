@@ -256,33 +256,45 @@ describe('gear selector', () => {
   });
 });
 
+async function startServer(portOffset: number) {
+  const { cfg, vj, out } = makeOutput();
+  cfg.port = 18765 + (process.pid % 1000) + portOffset;
+  cfg.listenHost = '127.0.0.1';
+  cfg.failsafeTimeoutMs = 300;
+  const telemetry = new TelemetryReader(1000, 'Local\\NoSuchMapping');
+  const gear = new GearSelector(out, () => null);
+  const server = new CompanionServer({
+    cfg,
+    out,
+    gear,
+    telemetry,
+    adb: null,
+    status: () => ({ vjoy: { ok: true, message: '' }, keyboard: { ok: true, message: '' }, telemetry: { ok: false, message: '' }, cameraMode: 'mouse' }),
+    log: () => {},
+  });
+  await server.listen();
+  return { cfg, vj, server };
+}
+
+async function openPhone(port: number) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}`);
+  const msgs: ServerMessage[] = [];
+  ws.on('message', (d, bin) => !bin && msgs.push(JSON.parse(d.toString())));
+  await new Promise((r) => ws.once('open', r));
+  return { ws, msgs };
+}
+
+const hello = JSON.stringify({ t: 'hello', v: 1, device: 'test', link: 'usb' });
+
 describe('server end-to-end', () => {
   it('discovery, hello, frames, telemetry push and disconnect failsafe', async () => {
-    const { cfg, vj, out } = makeOutput();
-    cfg.port = 18765 + (process.pid % 1000);
-    cfg.listenHost = '127.0.0.1';
-    cfg.failsafeTimeoutMs = 300;
-    const telemetry = new TelemetryReader(1000, 'Local\\NoSuchMapping');
-    const gear = new GearSelector(out, () => null);
-    const server = new CompanionServer({
-      cfg,
-      out,
-      gear,
-      telemetry,
-      adb: null,
-      status: () => ({ vjoy: { ok: true, message: '' }, keyboard: { ok: true, message: '' }, telemetry: { ok: false, message: '' }, cameraMode: 'mouse' }),
-      log: () => {},
-    });
-    await server.listen();
+    const { cfg, vj, server } = await startServer(0);
     try {
       const disc = (await (await fetch(`http://127.0.0.1:${cfg.port}${DISCOVERY_PATH}`)).json()) as { service: string };
       assert.equal(disc.service, SERVICE_ID);
 
-      const ws = new WebSocket(`ws://127.0.0.1:${cfg.port}${WS_PATH}`);
-      const msgs: ServerMessage[] = [];
-      ws.on('message', (d, bin) => !bin && msgs.push(JSON.parse(d.toString())));
-      await new Promise((r) => ws.once('open', r));
-      ws.send(JSON.stringify({ t: 'hello', v: 1, device: 'test', link: 'usb' }));
+      const { ws, msgs } = await openPhone(cfg.port);
+      ws.send(hello);
       ws.send(encodeFrame({ ...emptyFrame(), steer: -1, throttle: 1, buttons: actionBit('pass') }));
       await sleep(100);
       assert.equal(msgs[0]?.t, 'welcome');
@@ -303,6 +315,36 @@ describe('server end-to-end', () => {
       ws.terminate();
       await sleep(100);
       assert.equal(vj.axes.Z, 0, 'disconnect reset brake');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('only a socket that says hello replaces the live phone', async () => {
+    const { cfg, vj, server } = await startServer(1);
+    try {
+      const live = await openPhone(cfg.port);
+      live.ws.send(hello);
+      await sleep(50);
+
+      // An abandoned connection attempt that completes late: opens, never says hello.
+      const stray = await openPhone(cfg.port);
+      await sleep(100);
+      assert.ok(!live.msgs.some((m) => m.t === 'kick'), 'stray socket must not kick the live phone');
+      assert.equal(stray.msgs.length, 0, 'stray socket gets no session');
+      live.ws.send(encodeFrame({ ...emptyFrame(), throttle: 1 }));
+      await sleep(50);
+      assert.equal(vj.axes.Y, 1, 'live phone still drives');
+      stray.ws.terminate();
+
+      // A real second phone still takes over.
+      const second = await openPhone(cfg.port);
+      second.ws.send(hello);
+      await sleep(100);
+      assert.ok(live.msgs.some((m) => m.t === 'kick'), 'previous phone is told it was replaced');
+      assert.equal(second.msgs[0]?.t, 'welcome');
+      second.ws.terminate();
+      live.ws.terminate();
     } finally {
       server.close();
     }

@@ -214,6 +214,20 @@ class Connection {
       if (ws.readyState !== WebSocket.OPEN) ws.close();
     }, CONNECT_TIMEOUT_MS);
 
+    const lost = () => {
+      if (this.ws !== ws) return;
+      this.closeSocket();
+      input.releaseAll();
+      telemetryStore.set({ data: null, why: 'Not connected to PC' });
+      if (!this.running) return;
+      const hint =
+        s.connectionMode === 'usb'
+          ? 'USB: start the PC companion, plug in the phone and allow USB debugging.'
+          : `Wi-Fi: cannot reach ${host}:${s.port}. Check the companion and firewall.`;
+      this.patch({ status: 'waiting', message: hint, rttMs: null, companion: null });
+      this.scheduleReconnect();
+    };
+
     ws.onopen = () => {
       if (this.ws !== ws) return;
       if (this.connectTimer) clearTimeout(this.connectTimer);
@@ -230,7 +244,8 @@ class Connection {
       this.sendFrame();
       this.heartbeat = setInterval(() => {
         if (Date.now() - this.lastServerMsg > SERVER_SILENCE_MS) {
-          ws.close();
+          // Don't wait for onclose: when the PC is unreachable, Android only reports it ~60 s later.
+          lost();
           return;
         }
         if (Date.now() - this.lastSend >= HEARTBEAT_INTERVAL_MS - 10) this.sendFrame();
@@ -254,19 +269,7 @@ class Connection {
       /* onclose follows */
     };
 
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
-      this.closeSocket();
-      input.releaseAll();
-      telemetryStore.set({ data: null, why: 'Not connected to PC' });
-      if (!this.running) return;
-      const hint =
-        s.connectionMode === 'usb'
-          ? 'USB: start the PC companion, plug in the phone and allow USB debugging.'
-          : `Wi-Fi: cannot reach ${host}:${s.port}. Check the companion and firewall.`;
-      this.patch({ status: 'waiting', message: hint, rttMs: null, companion: null });
-      this.scheduleReconnect();
-    };
+    ws.onclose = lost;
   }
 
   private onMessage(msg: ServerMessage) {
@@ -315,7 +318,10 @@ class Connection {
     const ws = this.ws;
     this.ws = null;
     if (ws) {
-      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      ws.onmessage = ws.onclose = ws.onerror = null;
+      // Android can't cancel a socket that is still connecting (close() does nothing until it opens).
+      // Close it the moment it opens, so it doesn't linger as a second connection to the PC.
+      ws.onopen = () => ws.close();
       try {
         if (ws.readyState === WebSocket.OPEN) {
           // tell the PC to release everything before closing

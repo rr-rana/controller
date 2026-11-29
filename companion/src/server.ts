@@ -104,7 +104,7 @@ export class CompanionServer {
 
   close(): void {
     this.timers.forEach(clearInterval);
-    this.phone?.ws.close(1001, 'Companion shutting down');
+    this.phoneWss.clients.forEach((c) => c.close(1001, 'Companion shutting down'));
     this.uiWss.clients.forEach((c) => c.close());
     this.http.close();
   }
@@ -146,12 +146,33 @@ export class CompanionServer {
   // -------------------------------------------------------------- phone
 
   private onPhone(ws: WebSocket, req: http.IncomingMessage) {
+    const remote = req.socket.remoteAddress ?? '?';
+    // A socket only takes over once it says hello. A connection attempt the phone already gave up on
+    // can still complete later (Android can't cancel a connecting WebSocket). It never says hello,
+    // so it must not kick the live session.
+    let s: PhoneSession | null = null;
+    const helloTimer = setTimeout(() => ws.close(4001, 'No hello'), HELLO_TIMEOUT_MS);
+    ws.on('message', (data, isBinary) => {
+      if (!s) {
+        if (isBinary || !isHello(data)) return;
+        clearTimeout(helloTimer);
+        s = this.takeOver(ws, remote);
+      }
+      this.onPhoneMessage(s, data, isBinary);
+    });
+    ws.on('close', () => {
+      clearTimeout(helloTimer);
+      if (s) this.dropPhone(s, 'disconnected');
+    });
+    ws.on('error', (e) => this.event(`Phone socket error: ${e.message}`));
+  }
+
+  private takeOver(ws: WebSocket, remote: string): PhoneSession {
     if (this.phone) {
       this.sendTo(this.phone.ws, { t: 'kick', why: 'Another phone connected' });
       this.phone.ws.close(4000, 'Replaced by another connection');
       this.dropPhone(this.phone, 'replaced');
     }
-    const remote = req.socket.remoteAddress ?? '?';
     const s: PhoneSession = {
       ws,
       device: 'Android',
@@ -174,10 +195,7 @@ export class CompanionServer {
       bindings: this.d.cfg.bindings,
     });
     this.pushTelemetry(true);
-
-    ws.on('message', (data, isBinary) => this.onPhoneMessage(s, data, isBinary));
-    ws.on('close', () => this.dropPhone(s, 'disconnected'));
-    ws.on('error', (e) => this.event(`Phone socket error: ${e.message}`));
+    return s;
   }
 
   private dropPhone(s: PhoneSession, why: string) {
@@ -353,6 +371,17 @@ export class CompanionServer {
     };
     const json = JSON.stringify(snapshot);
     this.uiWss.clients.forEach((c) => c.readyState === WebSocket.OPEN && c.send(json));
+  }
+}
+
+/** A phone socket that hasn't said hello within this time is closed. */
+const HELLO_TIMEOUT_MS = 5000;
+
+function isHello(data: RawData): boolean {
+  try {
+    return (JSON.parse(data.toString()) as { t?: unknown }).t === 'hello';
+  } catch {
+    return false;
   }
 }
 

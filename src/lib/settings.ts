@@ -91,7 +91,7 @@ settingsStore.subscribe(() => {
     if (!file) return;
     try {
       if (!file.exists) file.create();
-      file.write(JSON.stringify(settingsStore.get()));
+      file.writeSync(JSON.stringify(settingsStore.get()));
     } catch (e) {
       console.warn('Failed to save settings', e);
     }
