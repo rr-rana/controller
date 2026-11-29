@@ -9,16 +9,13 @@
     "userInterfaceStyle": "dark",
     "backgroundColor": "#0b0d10",
     "ios": {
-      "icon": "./assets/expo.icon",
       "supportsTablet": true
     },
     "android": {
       "package": "com.rr.ets2controller",
       "adaptiveIcon": {
-        "backgroundColor": "#0b0d10",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "backgroundColor": "#000000",
+        "foregroundImage": "./assets/images/android-icon-foreground.png"
       },
       "predictiveBackGestureEnabled": false
     },
